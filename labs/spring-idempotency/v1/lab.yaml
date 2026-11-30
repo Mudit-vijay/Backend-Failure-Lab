@@ -1,0 +1,13 @@
+schemaVersion: 1
+labVersionId: spring-idempotency-v1
+assessment: spring-idempotency
+baseSha256: ed09fca0ca28d59ae2ed9e0b64b9efea04b1d52e44a74a4892163841477caf92
+
+# Platform-owned policy. Add existing business-logic source paths as a lab requires.
+editableFiles:
+  - src/main/java/bfl/lab/OrderService.java
+  - src/main/java/bfl/lab/IdempotencyStore.java
+
+limits:
+  maxFileBytes: 65536
+  maxSubmissionBytes: 131072
