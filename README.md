@@ -2,6 +2,8 @@
 
 A fresh rebuild by Mudit Vijay. Developers will edit broken Java backend labs in a React browser workspace, submit to Java middleware, and receive assessments from a Linux worker running on the owner's laptop.
 
+For the complete implemented/planned system design and a shareable AI-development handoff, see [system design](docs/system-design.md) and [Claude handoff prompt](docs/claude-handoff.md).
+
 ## What exists today
 
 The worker has two local operator-only profiles: a single-file hello-Java smoke lab and a **multi-file Spring Boot idempotency lab**. The project profile assembles a pinned base with replacements for selected Java files, builds the whole project offline, starts the application, grades behavior through a separate trusted HTTP probe, and confirms owned cleanup. See the [multi-file lab guide](labs/spring-idempotency/v1/README.md).
