@@ -37,7 +37,12 @@ public record ProjectWorkspace(Path path, String sourceSha256, int changedFiles)
         Map<String, String> changes = LabDefinition.readTree(changesDirectory,
                 lab.limits().maxFileBytes(), lab.limits().maxSubmissionBytes());
         Map<String, String> assembled = assemble(lab, changes);
-        Path workspace = stateRoot.resolve("project-" + attempt);
+        return prepare(assembled, changes.size(), stateRoot, attempt);
+    }
+
+    static ProjectWorkspace prepare(Map<String, String> assembled, int changedFiles, Path stateRoot, UUID attempt)
+            throws IOException {
+        Path workspace = stateRoot.resolve("work-" + attempt);
         Files.createDirectory(workspace, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         try {
             for (var entry : assembled.entrySet()) {
@@ -50,7 +55,7 @@ public record ProjectWorkspace(Path path, String sourceSha256, int changedFiles)
             try { remove(workspace, stateRoot, attempt); } catch (IOException cleanup) { e.addSuppressed(cleanup); }
             throw e;
         }
-        return new ProjectWorkspace(workspace, LabDefinition.fingerprint(assembled), changes.size());
+        return new ProjectWorkspace(workspace, LabDefinition.fingerprint(assembled), changedFiles);
     }
 
     public void remove(Path stateRoot, UUID attempt) throws IOException {
@@ -58,7 +63,7 @@ public record ProjectWorkspace(Path path, String sourceSha256, int changedFiles)
     }
 
     private static void remove(Path path, Path stateRoot, UUID attempt) throws IOException {
-        if (!path.getParent().equals(stateRoot) || !path.getFileName().toString().equals("project-" + attempt)) {
+        if (!path.getParent().equals(stateRoot) || !path.getFileName().toString().equals("work-" + attempt)) {
             throw new IOException("Refusing workspace removal outside this attempt");
         }
         try (var paths = Files.walk(path)) {

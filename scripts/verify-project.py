@@ -53,7 +53,7 @@ def verify():
         fail_count = sum(line.startswith("FAIL ") for line in output.splitlines())
         if passing_tests is not None and (pass_count != passing_tests or pass_count + fail_count != 7):
             raise RuntimeError(name + ": incorrect behavioral test results\n" + output[-5000:])
-        if state.exists() and (list(state.glob("project-*")) or (state / "QUARANTINED").exists()):
+        if state.exists() and (list(state.glob("work-*")) or list(state.glob("project-*")) or (state / "QUARANTINED").exists()):
             raise RuntimeError(name + ": unresolved workspace or quarantine")
         results.append({"fixture": name, "outcome": outcome, "changedFiles": changed_files,
                         "passingTests": pass_count, "failingTests": fail_count, "exitCode": result.returncode})

@@ -1,0 +1,105 @@
+{
+  "id": "spring-idempotency-v1",
+  "baseSha256": "ed09fca0ca28d59ae2ed9e0b64b9efea04b1d52e44a74a4892163841477caf92",
+  "configurationSha256": "4f7bf4d9bef94a6aa8a60e3219d3a1ae5be6b7cfd02b93566088745106084a3c",
+  "maxFileBytes": 65536,
+  "maxSubmissionBytes": 131072,
+  "files": [
+    {
+      "path": "pom.xml",
+      "content": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd\">\n    <modelVersion>4.0.0</modelVersion>\n    <parent>\n        <groupId>org.springframework.boot</groupId>\n        <artifactId>spring-boot-starter-parent</artifactId>\n        <version>4.1.3</version>\n        <relativePath/>\n    </parent>\n    <groupId>bfl.lab</groupId>\n    <artifactId>idempotency-lab</artifactId>\n    <version>1.0.0</version>\n    <properties><java.version>21</java.version></properties>\n    <dependencies>\n        <dependency>\n            <groupId>org.springframework.boot</groupId>\n            <artifactId>spring-boot-starter-webmvc</artifactId>\n        </dependency>\n    </dependencies>\n    <build>\n        <finalName>lab</finalName>\n        <plugins>\n            <plugin>\n                <groupId>org.apache.maven.plugins</groupId>\n                <artifactId>maven-compiler-plugin</artifactId>\n                <version>3.14.1</version>\n                <configuration><proc>none</proc></configuration>\n            </plugin>\n            <plugin>\n                <groupId>org.springframework.boot</groupId>\n                <artifactId>spring-boot-maven-plugin</artifactId>\n            </plugin>\n        </plugins>\n    </build>\n</project>\n",
+      "editable": false
+    },
+    {
+      "path": "src/main/java/bfl/lab/Application.java",
+      "content": "package bfl.lab;\n\nimport org.springframework.boot.SpringApplication;\nimport org.springframework.boot.autoconfigure.SpringBootApplication;\n\n@SpringBootApplication\npublic class Application {\n    public static void main(String[] args) {\n        SpringApplication.run(Application.class, args);\n    }\n}\n",
+      "editable": false
+    },
+    {
+      "path": "src/main/java/bfl/lab/IdempotencyConflict.java",
+      "content": "package bfl.lab;\n\npublic class IdempotencyConflict extends RuntimeException { }\n",
+      "editable": false
+    },
+    {
+      "path": "src/main/java/bfl/lab/IdempotencyStore.java",
+      "content": "package bfl.lab;\n\nimport java.util.HashMap;\nimport java.util.Map;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class IdempotencyStore {\n    private final Map<String, StoredRequest> entries = new HashMap<>();\n\n    // Intentionally broken: previously stored requests are never found.\n    public StoredRequest find(String key) { return null; }\n\n    public void save(String key, StoredRequest request) { entries.put(key, request); }\n\n    public int size() { return entries.size(); }\n}\n",
+      "editable": true
+    },
+    {
+      "path": "src/main/java/bfl/lab/Order.java",
+      "content": "package bfl.lab;\n\npublic record Order(String id, String item, int quantity) { }\n",
+      "editable": false
+    },
+    {
+      "path": "src/main/java/bfl/lab/OrderController.java",
+      "content": "package bfl.lab;\n\nimport org.springframework.http.HttpStatus;\nimport org.springframework.web.bind.annotation.*;\n\n/** Fixed API: plain text keeps the assessment transport independent of application JSON libraries. */\n@RestController\npublic class OrderController {\n    private final OrderService service;\n\n    public OrderController(OrderService service) { this.service = service; }\n\n    @GetMapping(value = \"/ready\", produces = \"text/plain\")\n    public String ready() { return \"ready\"; }\n\n    @PostMapping(value = \"/orders\", produces = \"text/plain\")\n    public String create(@RequestHeader(value = \"Idempotency-Key\", required = false) String key,\n                         @RequestParam(\"item\") String item, @RequestParam(\"quantity\") int quantity) {\n        return service.create(key, item, quantity).id();\n    }\n\n    @GetMapping(value = \"/orders/count\", produces = \"text/plain\")\n    public String count() { return Integer.toString(service.count()); }\n\n    @ExceptionHandler(IdempotencyConflict.class)\n    @ResponseStatus(HttpStatus.CONFLICT)\n    public String conflict() { return \"conflict\"; }\n\n    @ExceptionHandler(IllegalArgumentException.class)\n    @ResponseStatus(HttpStatus.BAD_REQUEST)\n    public String invalid() { return \"invalid request\"; }\n}\n",
+      "editable": false
+    },
+    {
+      "path": "src/main/java/bfl/lab/OrderService.java",
+      "content": "package bfl.lab;\n\nimport java.util.UUID;\nimport org.springframework.stereotype.Service;\n\n@Service\npublic class OrderService {\n    private final IdempotencyStore store;\n\n    public OrderService(IdempotencyStore store) { this.store = store; }\n\n    // Intentionally broken: retries create new orders; conflicts and validation are ignored.\n    public Order create(String key, String item, int quantity) {\n        Order order = new Order(UUID.randomUUID().toString(), item, quantity);\n        store.save(key, new StoredRequest(item, quantity, order));\n        return order;\n    }\n\n    public int count() { return store.size(); }\n}\n",
+      "editable": true
+    },
+    {
+      "path": "src/main/java/bfl/lab/StoredRequest.java",
+      "content": "package bfl.lab;\n\npublic record StoredRequest(String item, int quantity, Order order) { }\n",
+      "editable": false
+    },
+    {
+      "path": "src/main/resources/application.properties",
+      "content": "server.address=127.0.0.1\nserver.port=8080\nserver.tomcat.threads.max=32\nserver.tomcat.threads.min-spare=2\nspring.main.banner-mode=off\nlogging.level.root=WARN\nserver.error.include-message=never\nserver.error.include-stacktrace=never\n",
+      "editable": false
+    }
+  ],
+  "title": "The duplicate order",
+  "topic": "Idempotency",
+  "difficulty": "Intermediate",
+  "duration": "30–45 min",
+  "language": "Java 21",
+  "framework": "Spring Boot",
+  "number": "01",
+  "summary": "One click. Two orders. Fix an API that treats retries as new requests.",
+  "description": "A slow connection causes a customer to retry checkout. The API creates another order instead of returning the original. Repair the business logic so retries, conflicts and concurrent requests behave correctly.",
+  "hints": [
+    "Follow POST /orders from the controller into the service and store.",
+    "Check what happens when a key already exists, and when its payload changes.",
+    "A lookup followed by an insert is not automatically safe under concurrent requests."
+  ],
+  "requirements": [
+    {
+      "id": "create_order",
+      "title": "Create a valid order",
+      "detail": "A valid request returns an order UUID."
+    },
+    {
+      "id": "replay_same_key",
+      "title": "Replay the original response",
+      "detail": "The same key and payload return the original order."
+    },
+    {
+      "id": "conflict_without_mutation",
+      "title": "Reject conflicting payloads",
+      "detail": "Reusing a key with different data returns HTTP 409 without replacing the original."
+    },
+    {
+      "id": "original_after_conflict",
+      "title": "Preserve the first order",
+      "detail": "The original request still returns its original order after a conflict."
+    },
+    {
+      "id": "independent_keys",
+      "title": "Keep independent requests independent",
+      "detail": "Different keys create different orders."
+    },
+    {
+      "id": "concurrent_retries",
+      "title": "Handle simultaneous retries",
+      "detail": "Sixteen requests with the same key create exactly one order."
+    },
+    {
+      "id": "invalid_input_no_write",
+      "title": "Reject invalid input safely",
+      "detail": "Missing or blank keys, empty items and nonpositive quantities return HTTP 400 without writing state."
+    }
+  ]
+}

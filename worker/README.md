@@ -6,6 +6,10 @@
 - `doctor`: check Docker connectivity and whether the configured image is cached. This is a prerequisite check, not proof of safe anonymous execution.
 - `run --source PATH/TO/Main.java`: validate/snapshot source, compile, execute, assess and confirm local cleanup.
 - `run-project --lab-root LAB_DIRECTORY --changes REPLACEMENT_DIRECTORY`: assemble the pinned multi-file Spring Boot base with allowed replacements, build offline, launch, assess through a separate trusted probe, and confirm cleanup. See [project profile](../labs/spring-idempotency/v1/README.md).
+- `recover`: reconcile unfinished journals and owned resources before new execution; never rerun source.
+- `outbox`: list digest-verified pending local reports.
+- `report ATTEMPT_UUID`: display a verified durable report.
+- `ack ATTEMPT_UUID --sha256 DIGEST`: explicitly acknowledge exact local report bytes; this is not remote delivery.
 - `lab-info --lab-root LAB_DIRECTORY`: validate lab.yaml and the base fingerprint, then print machine-readable key=value metadata without Docker or state changes. The SDK builder calls this same parser instead of maintaining a second YAML implementation.
 
 Run from Ubuntu as your ordinary user, not root. Use the repository root as your current directory for the commands in the root README. Build output is worker/target/bfl-worker.jar. SnakeYAML is bundled in the executable JAR; only Java 21 is required at worker runtime. Rebuild the worker before calling the SDK setup script.
@@ -43,13 +47,14 @@ The worker holds a local file lock to prevent simultaneous runs sharing its stat
 | TIMED_OUT | 13 |
 | OUTPUT_LIMIT_EXCEEDED | 14 |
 | STARTUP_FAILED (project application readiness) | 15 |
+| Recovered interrupted assessment | 16 |
 | INFRA_ERROR / unconfirmed cleanup | 20 |
 | Interrupted Java thread | 130 |
 
-The report is human-readable CLI output, not an implemented HTTP/JSON contract. A code failure and an execution-infrastructure failure are different outcomes.
+The CLI displays human-readable output. It also durably saves a bounded YAML assessment and finalized report with exact byte digest; these are local state schema 1, not an implemented middleware HTTP/JSON contract. A code failure and an execution-infrastructure failure are different outcomes.
 
 ## Limitations
 
 These profiles only run trusted operator-controlled local source. Container restrictions reduce access but do not qualify the host for strangers' code. The fixed Spring Boot lab is supported; arbitrary backend projects, learner-selected dependencies, external databases and browser submissions are not.
 
-Durable journals, saved reports, lease handling and restart recovery are not implemented yet. A forced process kill, OS shutdown or abrupt terminal termination can leave a stopped or running owned container and temporary workspace. Use the printed attempt label/name and exact resource inspection for investigation; never use global Docker prune/stop commands. The next increment adds durable ownership and restart recovery before any remote polling is introduced.
+Durable intent/journal checkpoints, assessment/report files, a local outbox and restart reconciliation are implemented. See [recovery operations and verification status](../docs/worker-recovery.md). Forced termination may leave owned containers/workspaces until recovery is run; the next local assessment automatically reconciles first. Foreign/legacy state is never adopted or deleted automatically. Remote leases/result upload are not implemented. The full maintained gate passed on 6 December 2026, including eight live recovery/outbox scenarios. This verifies process interruption and restart behavior, not physical power-loss behavior.

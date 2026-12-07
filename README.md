@@ -4,11 +4,13 @@ A fresh rebuild by Mudit Vijay. Developers will edit broken Java backend labs in
 
 For the complete implemented/planned system design and a shareable AI-development handoff, see [system design](docs/system-design.md) and [Claude handoff prompt](docs/claude-handoff.md).
 
+Development conventions are in [AGENTS.md](AGENTS.md), with scoped instructions under worker/, labs/ and scripts/. Reusable repository skills cover [BFL development](.agents/skills/bfl-development/SKILL.md), [worker/recovery development](.agents/skills/bfl-worker-development/SKILL.md) and [code explanation](.agents/skills/bfl-code-explanation/SKILL.md). These files guide work; they do not execute checks or grant publishing/deployment permission.
+
 ## What exists today
 
 The worker has two local operator-only profiles: a single-file hello-Java smoke lab and a **multi-file Spring Boot idempotency lab**. The project profile assembles a pinned base with replacements for selected Java files, builds the whole project offline, starts the application, grades behavior through a separate trusted HTTP probe, and confirms owned cleanup. See the [multi-file lab guide](labs/spring-idempotency/v1/README.md).
 
-Middleware, PostgreSQL queue, authentication, React UI, leases and durable reports/recovery are **not implemented yet**. The middleware/ and frontend/ READMEs are explicit plans, not functioning services.
+Durable attempt journals, resource intents, saved assessment reports, a local outbox and restart reconciliation are now implemented for both profiles. See [worker recovery](docs/worker-recovery.md). Verified on 6 December 2026 with 56 unit tests, six Java scenarios, nine project scenarios and eight live recovery/outbox scenarios. These are process-interruption tests, not physical power-cut tests. The [middleware admission increment](middleware/README.md) now implements a local-operator submission API, PostgreSQL/Flyway queue storage, owner-scoped reads, idempotent retries, bounded admission and queued-job expiry. Its three unit and twelve real PostgreSQL/HTTP integration tests passed on 7 December 2026. Worker claims/leases, accepted results, public learner authentication and React remain **not implemented**; the worker still runs through its local CLI. See [submission system design](docs/middleware-submissions.md).
 
 ## Run the first increment
 

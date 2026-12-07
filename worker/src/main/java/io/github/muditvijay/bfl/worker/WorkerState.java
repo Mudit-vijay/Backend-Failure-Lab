@@ -24,6 +24,10 @@ public final class WorkerState implements AutoCloseable {
     }
 
     public static WorkerState open(WorkerConfig config) throws IOException, InterruptedException {
+        return open(config, false);
+    }
+
+    static WorkerState open(WorkerConfig config, boolean recovery) throws IOException, InterruptedException {
         if (!System.getProperty("os.name").equals("Linux")) {
             throw new IllegalArgumentException("Run execution inside Ubuntu/Linux");
         }
@@ -31,6 +35,8 @@ public final class WorkerState implements AutoCloseable {
         Path root = config.stateRoot();
         Files.createDirectories(root, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         if (!root.toRealPath().equals(root)) throw new IOException("State root must be canonical without symlinks");
+        // Persist newly created directory entries up to an existing filesystem root.
+        for (Path parent = root; parent != null; parent = parent.getParent()) DurableFiles.forceDirectory(parent);
         for (var permission : Files.getPosixFilePermissions(root)) {
             if (permission.name().startsWith("GROUP_") || permission.name().startsWith("OTHERS_")) {
                 throw new IOException("State root must be private to its owner (chmod 700)");
@@ -43,7 +49,7 @@ public final class WorkerState implements AutoCloseable {
             FileLock lock = channel.tryLock();
             if (lock == null) throw new IOException("Another run owns this worker state directory");
             Files.setPosixFilePermissions(lockPath, PosixFilePermissions.fromString("rw-------"));
-            if (Files.exists(root.resolve("QUARANTINED"), LinkOption.NOFOLLOW_LINKS)) {
+            if (!recovery && Files.exists(root.resolve("QUARANTINED"), LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Worker is quarantined; inspect owned resources before running again");
             }
             return new WorkerState(channel, lock, root, user);
@@ -58,9 +64,21 @@ public final class WorkerState implements AutoCloseable {
     public String user() { return user; }
 
     public void quarantine(String reason) throws IOException {
-        Files.writeString(root.resolve("QUARANTINED"), reason + "\n", StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS);
-        Files.setPosixFilePermissions(root.resolve("QUARANTINED"), PosixFilePermissions.fromString("rw-------"));
+        Path marker = root.resolve("QUARANTINED");
+        // Never replace an operator/legacy quarantine with an automatically clearable one.
+        if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) return;
+        DurableFiles.write(marker, (reason + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8), false);
+    }
+
+    void clearRecoveryQuarantine() throws IOException {
+        Path marker = root.resolve("QUARANTINED");
+        if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) return;
+        String reason = new String(DurableFiles.read(marker, 4096), java.nio.charset.StandardCharsets.UTF_8);
+        if (!reason.startsWith("RECOVERY_REQUIRED:")) {
+            throw new IOException("Operator/legacy quarantine requires investigation; not cleared automatically");
+        }
+        Files.delete(marker);
+        DurableFiles.forceDirectory(root);
     }
 
     private static String linuxUser() throws IOException, InterruptedException {

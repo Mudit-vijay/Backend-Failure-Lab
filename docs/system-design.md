@@ -1,8 +1,8 @@
 # Backend Failure Lab — system design and implementation handoff
 
-Prepared 2 December 2026. Repository: https://github.com/Mudit-vijay/Backend-Failure-Lab
+Prepared 2 December 2026; local recovery updated 6 December and middleware admission updated 7 December 2026. Repository: https://github.com/Mudit-vijay/Backend-Failure-Lab
 
-Reviewed implementation baseline: `ef45f0d9a2cb81146e9fe18175da955c347161bb`. This document describes that baseline plus explicitly labeled proposed work. Check the actual checkout before implementing anything: a later commit may change the details below. This document is not evidence of a deployed frontend, middleware or database.
+Reviewed implementation baseline: `ef45f0d9a2cb81146e9fe18175da955c347161bb`. That commit is the published execution baseline. The local, uncommitted 6 December recovery increment adds durable journals, reports/outbox and restart reconciliation; its full offline/live verification passed on 6 December 2026. The recovery guide describes that extension. A further local middleware increment implements PostgreSQL admission and submission idempotency; see [its implemented contract](../middleware/README.md) and [database/flow design](middleware-submissions.md). Other proposed work is explicitly labeled. Check the actual checkout before implementing anything: a later commit may change the details below. This document is not evidence of a deployed frontend, middleware or database.
 
 ## 1. Product and constraints
 
@@ -30,10 +30,10 @@ Decisions to preserve:
 | Safe YAML manifest, configurable editable paths/limits | Implemented |
 | Offline project build, separate HTTP probe, host grading | Implemented |
 | Per-state-directory lock, ownership-checked cleanup, quarantine marker | Implemented |
-| Durable attempt journal, result outbox and restart recovery | Not implemented |
-| Middleware application / HTTP worker API | Not implemented; middleware/ contains a planning README |
-| PostgreSQL schema, Flyway migrations, queue, leases | Not implemented; schema below is proposed |
-| React editor, login, submission API, polling UI | Not implemented; frontend/ contains a planning README |
+| Durable attempt journal, local result outbox and restart recovery | Implemented locally; live process interruption/restart verification passed 6 December 2026 |
+| Middleware application / HTTP worker API | Submission admission and owner-scoped status API implemented; worker API remains planned |
+| PostgreSQL schema, Flyway migrations, queue, leases | Admission schema/immutable queue/expiry implemented and tested; attempts, leases/results/completion remain planned |
+| React editor, login, polling UI | Not implemented; frontend/ contains a planning README. The separate local-operator submission API is implemented |
 | Learner database credentials / hosted PostgreSQL adapter | Not implemented |
 | Anonymous or multi-tenant execution qualification | Not implemented |
 
@@ -41,7 +41,7 @@ The original December target dates in roadmap.md are historical targets, not pro
 
 ## 3. Intended three-service architecture
 
-The middleware and browser arrows are future interfaces. Today, local CLI commands invoke the worker directly.
+Browser and worker-to-middleware arrows remain future integration. Local CLI commands invoke the worker directly; a separate local middleware API can now validate and queue submissions but does not dispatch them.
 
 ```mermaid
 flowchart TB
@@ -53,14 +53,14 @@ flowchart TB
         Editor --> Client
         Client --> Viewer
     end
-    subgraph Middleware[Java middleware - planned]
+    subgraph Middleware[Java middleware - admission implemented, execution API planned]
         Auth[Authentication and role checks]
         Admission[Validation and idempotent admission]
         Queue[Transactional claims and leases]
         Results[Report acceptance and completion]
         Sweep[Expiry and retention sweeper]
     end
-    DB[(PostgreSQL - planned)]
+    DB[(PostgreSQL - admission schema implemented)]
     subgraph Laptop[Ubuntu Linux worker on owner laptop]
         Worker[Implemented local worker]
         App[Build and application container]
@@ -196,15 +196,15 @@ RunReport.Outcome currently includes PASSED, TEST_FAILED, COMPILATION_FAILED, RU
 
 The runner removes the probe before the application, checking attempt labels and exact IDs and confirming absence through successful Docker queries. Failure to query Docker is not proof of absence. Unconfirmed cleanup must not yield PASSED; it quarantines the worker. A local lock allows one run per state directory, not coordination across machines.
 
-Current local state contains lock/quarantine files and temporary workspaces. ProjectReport is an in-memory record printed by the CLI. There is no durable result file/outbox or automatic restart reconciliation. Ordinary finally blocks do not run after every SIGKILL, OS crash or power loss; do not claim crash safety yet.
+Current local state contains a stable state ID, lock/quarantine, revisioned attempt journals, durable assessments, finalized report/outbox files and temporary workspaces. ProjectReport is serialized into bounded local YAML evidence; the CLI still prints it. New local runs reconcile unfinished attempts without rerunning source. Ordinary finally blocks do not run after every SIGKILL, OS crash or power loss, so intents and atomic forced checkpoints provide the recovery basis. Live process-kill/restart verification passed on 6 December 2026; see [worker recovery](worker-recovery.md).
 
-## 5. Target middleware and database — proposed, not implemented
+## 5. Target middleware and database — admission subset implemented
 
-Use Java 21 / Spring Boot, PostgreSQL and Flyway. The middleware database is the control plane, separate from any future learner-owned practice database. No executable migration or deployed service is supplied by this document.
+Use Java 21 / Spring Boot, PostgreSQL and Flyway. The middleware database is the control plane, separate from any future learner-owned practice database. Executable admission migrations and a local operator service now exist under middleware/. The tables/transaction/API lists below remain the broader target: only POST /v1/jobs, GET /v1/jobs/{id}, GET /v1/labs, submission snapshots/idempotency and queued expiry are implemented. Consult [the admission contract](../middleware/README.md) for exact current fields, limits and statuses. No hosted deployment is claimed.
 
 ### Logical entities
 
-Names/columns below are a proposal for the first migration, not a transcription of existing tables. Review them with the transaction/API design before implementation.
+Names/columns below describe the complete target, not a transcription of the current admission-only schema. Current jobs have QUEUED/EXPIRED states and no attempt reference yet. The implemented schema adds registered base-file digests (lab_files) and an admission mutex; see [current database design](middleware-submissions.md).
 
 | Entity | Main fields / constraints |
 |---|---|
@@ -253,7 +253,7 @@ Do not rely on owner-bypassing RLS as authorization. Service reads must scope th
 
 ### Proposed API surface
 
-All routes, payloads and status codes need a versioned contract and tests before either client is implemented. These are proposed paths, not existing endpoints.
+The submission, owner-scoped job status and lab-metadata routes below now exist for a configured local operator. Their exact tested contract is in middleware/README.md. All other routes remain proposed and need versioned contracts/tests before client integration.
 
 | Actor | Method and path | Purpose |
 |---|---|---|
@@ -268,7 +268,7 @@ All routes, payloads and status codes need a versioned contract and tests before
 | Worker | POST /v1/worker/attempts/{id}/result | Submit exact durable report and digest |
 | Worker | POST /v1/worker/attempts/{id}/result-receipt | Reconcile lost acceptance acknowledgements |
 
-Proposed local-demo defaults to evaluate: queue capacity 10, one active job per owner/worker, 120-second lease renewed around every 10 seconds, queued TTL 15 minutes, expiry sweep around every 15 seconds. None is current middleware behavior. Choose hard attempt-lifetime, HTTP-body, result-size, per-owner rate and retention caps explicitly. JSON encoding size and decoded UTF-8 source size are different limits.
+Proposed local-demo defaults to evaluate: queue capacity 10, one active job per owner/worker, 120-second lease renewed around every 10 seconds, queued TTL 15 minutes, expiry sweep around every 15 seconds. Current admission defaults are queue capacity 10, queued TTL 15 minutes and a 15-second sweep, with lazy expiry on submit/status reads. One-active-job-per-owner, worker limits and all lease defaults remain proposals. Current JSON body limit is 2 MiB; per-lab decoded limits come from the registered policy. Choose hard attempt-lifetime, HTTP-body, result-size, per-owner rate and retention caps explicitly. JSON encoding size and decoded UTF-8 source size are different limits.
 
 Do not expose filesystem lab-root paths, SDK tags, launch commands, trusted YAML or grader code as learner-controlled request fields. Centralize base URLs/route constants and keep worker credentials off the browser and out of learner containers.
 
@@ -309,9 +309,9 @@ sequenceDiagram
 
 Compilation/test failure is a terminal assessment, not a reason to rerun source automatically. If execution ownership is lost, stop and clean up; an old worker may not award completion. Exact job states and new persisted schemas must be designed; do not confuse them with the implemented process-status or assessment-outcome enums.
 
-## 7. Recovery and failure handling — next implementation increment
+## 7. Recovery and failure handling — implemented locally, process-recovery checks passed
 
-Add durable recovery before remote work admission:
+The local recovery increment implements journals, intent checkpoints, immutable assessment/final report bytes, digest-checked pending/acknowledged delivery state, startup reconciliation and owned cleanup. It does not implement remote delivery/leases. The following principles continue to govern the later middleware integration:
 
 - Persist immutable attempt/lab/base/configuration/source identity and resource intent before creation; checkpoint actual owned container IDs and phases afterward.
 - Save an immutable bounded report and digest before upload. Keep delivery state until a matching accepted/stale receipt resolves it. Never rerun source merely because an acknowledgement was lost.
@@ -327,7 +327,7 @@ Add durable recovery before remote work admission:
 | App cannot become ready | Current project reports STARTUP_FAILED with available log |
 | Infinite command/excess output | Current process budgets stop the command; runner cleans containers |
 | Unconfirmed local cleanup | Current worker quarantines; never awards PASSED |
-| Forced kill or power loss | Automatic durable recovery is absent; add journals/ownership reconciliation |
+| Forced kill or power loss | Durable local reconciliation is implemented; live process-kill/restart suite passed on 6 December 2026; physical power-cut testing is not claimed |
 | Lost browser submit response | Future UI must retry the same immutable key/payload |
 | Expired lease | Future middleware expires; worker stops and stale result is rejected |
 | Lost result receipt | Future worker reconciles durable report; no recompilation |
@@ -357,12 +357,12 @@ python3 scripts/check.py --live
 # Add --offline only when required Maven artifacts are already cached.
 ```
 
-The live gate requires Docker, the approved Temurin image and explicitly built project SDK. It uses temporary fixture state, verifies cleanup and protects unrelated containers. Do not skip unavailable prerequisites and report a pass; report incomplete/failure honestly. Build output/reports remain ignored under worker/target/. No tests were rerun solely to write this document.
+The live gate requires Docker, the approved Temurin image and explicitly built project SDK. It uses temporary fixture state, verifies cleanup and protects unrelated containers. Do not skip unavailable prerequisites and report a pass; report incomplete/failure honestly. Build output/reports remain ignored under worker/target/. The recovery status above reflects the full maintained gate run on 6 December 2026; other implementation boundaries remain as labeled.
 
 Recommended order:
 
-1. Durable local journals, immutable result storage and restart recovery, with crash/failure injection.
-2. Agree on job/attempt/report contract and PostgreSQL migration; implement transactional admission/ownership/expiry and real PostgreSQL tests.
+1. Preserve the verified local recovery behavior and rerun its maintained gate after lifecycle changes. Physical power-cut testing remains outside the recorded process-kill evidence.
+2. Preserve the tested admission schema/contract; implement authenticated claim/attempt/lease/result-receipt ownership and its PostgreSQL migrations/tests. Local admission/idempotency/queued expiry are complete; execution ownership is not.
 3. Connect outbound worker polling/lease/reconciliation to that actual service.
 4. Build React against the implemented API and prove real passing/failing/compile/startup/recovery flows.
 5. Add real authentication/invite admission and appropriate dedicated isolation before external learners.

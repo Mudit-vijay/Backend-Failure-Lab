@@ -65,7 +65,7 @@ Maven may emit a Jansi native-console warning because the container's temporary 
 | concurrent_retries | Sixteen simultaneous requests for one key create one order |
 | invalid_input_no_write | Missing/blank keys, empty items and nonpositive quantities return 400 without changing state |
 
-This is one running application instance using in-memory state. Restart durability, distributed replicas, hosted PostgreSQL, browser submissions, durable worker recovery and anonymous-code isolation are not established by this lab.
+This is one running application instance using in-memory state. Application restart durability, distributed replicas, hosted PostgreSQL, browser submissions and anonymous-code isolation are not established by this lab. Durable worker recovery is implemented separately; its live process-kill/restart checks passed on 6 December 2026 (see docs/worker-recovery.md).
 
 ## Verify
 

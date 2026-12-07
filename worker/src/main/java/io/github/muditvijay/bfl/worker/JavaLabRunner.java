@@ -18,7 +18,7 @@ import java.util.UUID;
 import static io.github.muditvijay.bfl.worker.RunReport.Outcome;
 
 /**
- * First local execution profile. Queue leases and durable crash recovery are separate future increments.
+ * Single-file local execution profile with durable intent, reports and restart reconciliation. Queue leases remain future work.
  */
 public final class JavaLabRunner {
     public static final int SOURCE_LIMIT = 65_536;
@@ -36,10 +36,11 @@ public final class JavaLabRunner {
             throw new IllegalArgumentException("Run execution inside Ubuntu/Linux");
         }
         byte[] sourceBytes = readSource(source);
-        try (WorkerState state = WorkerState.open(config)) {
-            DockerClient.requireSuccess(docker.command(Duration.ofSeconds(10), "image", "inspect", config.javaImage()),
-                    "Approved Java image is unavailable; runs never download an image automatically");
-            return execute(sourceBytes, state.user());
+        try (WorkerState state = WorkerState.open(config, true)) {
+            AttemptStore store = new AttemptStore(state);
+            WorkerRecovery.recover(state, store, docker);
+            String imageId = docker.pinImage(config.javaImage());
+            return execute(sourceBytes, state, store, imageId);
         }
     }
 
@@ -67,25 +68,29 @@ public final class JavaLabRunner {
         return bytes;
     }
 
-    private RunReport execute(byte[] source, String user) throws IOException, InterruptedException {
+    private RunReport execute(byte[] source, WorkerState state, AttemptStore store, String imageId) throws IOException, InterruptedException {
         UUID attempt = UUID.randomUUID();
         String name = "bfl-local-" + attempt;
-        Path workspace = Files.createTempDirectory(config.stateRoot(), "attempt-" + attempt + "-",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        String digest = sha256(source);
+        String contract = sha256(EXPECTED_STDOUT.getBytes(StandardCharsets.UTF_8));
+        store.begin(attempt, "hello", "hello-java-v1", contract, contract, digest, imageId);
+        Path workspace = store.workspace(attempt);
         Outcome outcome = Outcome.INFRA_ERROR;
         String compiler = "";
         String stdout = "";
         String stderr = "";
         String message = "";
-        boolean createAttempted = false;
         boolean cleanupSucceeded = true;
         boolean interrupted = false;
 
         try {
+            Files.createDirectory(workspace, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             Files.write(workspace.resolve("Main.java"), source, StandardOpenOption.CREATE_NEW);
-            createAttempted = true;
-            DockerClient.requireSuccess(docker.create(name, attempt, workspace, user, config.javaImage()),
-                    "Container creation failed");
+            store.intent(attempt, name, "local-java-worker");
+            var creation = docker.createTracked(name, attempt, workspace, state.user(), imageId, store.stateId());
+            DockerClient.requireSuccess(creation, "Container creation failed");
+            store.created(attempt, name, creation.stdout().strip());
+            store.phase(attempt, AttemptJournal.Phase.BUILDING);
             DockerClient.requireSuccess(docker.command(Duration.ofSeconds(10), "start", name), "Container start failed");
 
             var compilation = docker.command(Duration.ofSeconds(20), "exec", name,
@@ -93,6 +98,7 @@ public final class JavaLabRunner {
             compiler = compilation.stdout() + compilation.stderr();
             outcome = failureOutcome(compilation, Outcome.COMPILATION_FAILED);
             if (compilation.succeeded()) {
+                store.phase(attempt, AttemptJournal.Phase.RUNNING);
                 var execution = docker.command(Duration.ofSeconds(5), "exec", name,
                         "java", "-Xmx128m", "-XX:ActiveProcessorCount=1", "-cp", "/tmp", "Main");
                 stdout = execution.stdout();
@@ -107,25 +113,19 @@ public final class JavaLabRunner {
             message = e.getMessage();
         } catch (InterruptedException e) {
             interrupted = true;
+            outcome = Outcome.INTERRUPTED;
             message = "Run interrupted; cleanup attempted";
         } finally {
             try {
-                if (createAttempted) {
-                    docker.removeOwned(name, attempt);
-                }
-                Files.deleteIfExists(workspace.resolve("Main.java"));
-                Files.delete(workspace);
-            } catch (IOException | InterruptedException e) {
-                cleanupSucceeded = false;
-                outcome = Outcome.INFRA_ERROR;
-                message = "Local cleanup unconfirmed for " + name + "; inspect resources before clearing quarantine";
-                Files.writeString(config.stateRoot().resolve("QUARANTINED"), message + "\n",
-                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-                if (e instanceof InterruptedException) {
-                    interrupted = true;
-                }
+                store.saveAssessment(attempt, StateCodec.report(new RunReport(attempt, outcome, digest, compiler,
+                        stdout, stderr, false, message)));
+            } finally {
+                try { WorkerRecovery.cleanup(state, store, docker, attempt); }
+                catch (IOException e) { cleanupSucceeded = false; outcome = Outcome.INFRA_ERROR; message = e.getMessage(); }
+                catch (InterruptedException e) { cleanupSucceeded = false; interrupted = true; }
             }
         }
+        if (cleanupSucceeded) store.finish(attempt);
         if (interrupted) {
             Thread.currentThread().interrupt();
             throw new InterruptedException(message);

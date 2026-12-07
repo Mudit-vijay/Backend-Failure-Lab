@@ -26,11 +26,24 @@ public final class ProjectLabRunner {
 
     public ProjectReport run(Path labRoot, Path changes) throws IOException, InterruptedException {
         LabDefinition lab = LabDefinition.load(labRoot);
-        try (WorkerState state = WorkerState.open(config)) {
+        try (WorkerState state = WorkerState.open(config, true)) {
+            AttemptStore store = new AttemptStore(state);
+            WorkerRecovery.recover(state, store, docker);
             String pinnedImage = approvedImage(lab);
             UUID attempt = UUID.randomUUID();
-            ProjectWorkspace workspace = ProjectWorkspace.prepare(lab, changes, state.root(), attempt);
-            return execute(lab, workspace, state, attempt, pinnedImage);
+            var replacements = LabDefinition.readTree(changes, lab.limits().maxFileBytes(), lab.limits().maxSubmissionBytes());
+            var assembled = ProjectWorkspace.assemble(lab, replacements);
+            store.begin(attempt, "project", lab.id(), lab.baseSha256(), lab.configurationSha256(),
+                    LabDefinition.fingerprint(assembled), pinnedImage);
+            ProjectWorkspace workspace;
+            try {
+                workspace = ProjectWorkspace.prepare(assembled, replacements.size(), state.root(), attempt);
+            } catch (IOException | RuntimeException e) {
+                WorkerRecovery.cleanup(state, store, docker, attempt);
+                store.finish(attempt);
+                throw e;
+            }
+            return execute(lab, workspace, state, store, attempt, pinnedImage);
         }
     }
 
@@ -48,11 +61,9 @@ public final class ProjectLabRunner {
     }
 
     private ProjectReport execute(LabDefinition lab, ProjectWorkspace workspace, WorkerState state,
-                                  UUID attempt, String pinnedImage) throws IOException, InterruptedException {
+                                  AttemptStore store, UUID attempt, String pinnedImage) throws IOException, InterruptedException {
         String application = "bfl-project-" + attempt;
         String probe = "bfl-probe-" + attempt;
-        boolean applicationAttempted = false;
-        boolean probeAttempted = false;
         boolean applicationStarted = false;
         boolean cleanupSucceeded = true;
         boolean interrupted = false;
@@ -63,8 +74,10 @@ public final class ProjectLabRunner {
         List<ProjectReport.TestResult> tests = List.of();
 
         try {
-            applicationAttempted = true;
-            createApplication(application, attempt, workspace.path(), state.user(), pinnedImage);
+            store.intent(attempt, application, "local-project-worker");
+            String applicationId = createApplication(application, attempt, workspace.path(), state.user(), pinnedImage, store.stateId());
+            store.created(attempt, application, applicationId);
+            store.phase(attempt, AttemptJournal.Phase.BUILDING);
             DockerClient.requireSuccess(docker.command(Duration.ofSeconds(10), "start", application), "Cannot start build container");
             applicationStarted = true;
             var build = docker.command(Duration.ofSeconds(120), "exec", application, "/opt/bfl/build.sh");
@@ -73,10 +86,13 @@ public final class ProjectLabRunner {
                 outcome = buildOutcome(build);
                 message = outcome == Outcome.INFRA_ERROR ? "Fixed offline build tooling failed; inspect compiler diagnostics" : "Project build did not succeed";
             } else {
+                store.phase(attempt, AttemptJournal.Phase.RUNNING);
                 DockerClient.requireSuccess(docker.command(Duration.ofSeconds(10), "exec", "--detach", application,
                         "/opt/bfl/start.sh"), "Cannot launch the application");
-                probeAttempted = true;
-                createProbe(probe, application, attempt, pinnedImage);
+                store.intent(attempt, probe, "local-project-worker");
+                String probeId = createProbe(probe, application, attempt, pinnedImage, store.stateId());
+                store.created(attempt, probe, probeId);
+                store.phase(attempt, AttemptJournal.Phase.ASSESSING);
                 var transport = docker.command(Duration.ofSeconds(65), "start", "--attach", probe);
                 if (transport.succeeded()) {
                     try {
@@ -104,29 +120,20 @@ public final class ProjectLabRunner {
             message = e.getMessage();
         } catch (InterruptedException e) {
             interrupted = true;
+            outcome = Outcome.INTERRUPTED;
             message = "Project execution interrupted; cleanup attempted";
         } finally {
-            var names = new ArrayList<String>();
-            if (probeAttempted) names.add(probe);
-            if (applicationAttempted) names.add(application);
-            for (String name : names) {
-                try {
-                    docker.removeOwned(name, attempt);
-                } catch (IOException | InterruptedException e) {
-                    cleanupSucceeded = false;
-                    if (e instanceof InterruptedException) interrupted = true;
-                    message = "Container cleanup unconfirmed for " + name;
-                }
-            }
-            if (cleanupSucceeded) {
-                try { workspace.remove(state.root(), attempt); }
-                catch (IOException e) { cleanupSucceeded = false; message = "Project workspace cleanup failed"; }
-            }
-            if (!cleanupSucceeded) {
-                outcome = Outcome.INFRA_ERROR;
-                state.quarantine(message + "; attempt " + attempt);
+            try {
+                store.saveAssessment(attempt, StateCodec.report(new ProjectReport(attempt, lab.id(), lab.baseSha256(),
+                        lab.configurationSha256(), workspace.sourceSha256(), workspace.changedFiles(), outcome,
+                        compiler, applicationLog, tests, false, message)));
+            } finally {
+                try { WorkerRecovery.cleanup(state, store, docker, attempt); }
+                catch (IOException e) { cleanupSucceeded = false; outcome = Outcome.INFRA_ERROR; message = e.getMessage(); }
+                catch (InterruptedException e) { cleanupSucceeded = false; interrupted = true; }
             }
         }
+        if (cleanupSucceeded) store.finish(attempt);
         if (interrupted) {
             Thread.currentThread().interrupt();
             throw new InterruptedException(message);
@@ -146,22 +153,26 @@ public final class ProjectLabRunner {
         return Outcome.INFRA_ERROR;
     }
 
-    private void createApplication(String name, UUID attempt, Path workspace, String user, String pinnedImage)
+    private String createApplication(String name, UUID attempt, Path workspace, String user, String pinnedImage, UUID stateId)
             throws IOException, InterruptedException {
         var arguments = restrictedCreate(name, attempt, "none", user, "768m", "256", "256m");
+        arguments.addAll(1, List.of("--label", "bfl.state=" + stateId));
         arguments.addAll(List.of("--mount", "type=bind,src=" + workspace + ",dst=/work,readonly",
                 pinnedImage, "sleep", "300"));
-        DockerClient.requireSuccess(docker.command(Duration.ofSeconds(20), arguments.toArray(String[]::new)),
-                "Cannot create project container");
+        var result = docker.command(Duration.ofSeconds(20), arguments.toArray(String[]::new));
+        DockerClient.requireSuccess(result, "Cannot create project container");
+        return result.stdout().strip();
     }
 
-    private void createProbe(String name, String application, UUID attempt, String pinnedImage)
+    private String createProbe(String name, String application, UUID attempt, String pinnedImage, UUID stateId)
             throws IOException, InterruptedException {
         var arguments = restrictedCreate(name, attempt, "container:" + application, "10001:10001", "192m", "128", "32m");
+        arguments.addAll(1, List.of("--label", "bfl.state=" + stateId));
         arguments.addAll(List.of(pinnedImage, "java", "-Xmx96m", "-XX:ActiveProcessorCount=1",
                 "-cp", "/opt/bfl/probe", "Probe"));
-        DockerClient.requireSuccess(docker.command(Duration.ofSeconds(20), arguments.toArray(String[]::new)),
-                "Cannot create assessment probe container");
+        var result = docker.command(Duration.ofSeconds(20), arguments.toArray(String[]::new));
+        DockerClient.requireSuccess(result, "Cannot create assessment probe container");
+        return result.stdout().strip();
     }
 
     private static ArrayList<String> restrictedCreate(String name, UUID attempt, String network, String user,

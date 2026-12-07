@@ -10,7 +10,23 @@ public final class WorkerMain {
     private WorkerMain() { }
 
     public static void main(String[] args) {
-        System.exit(run(args, System.getenv(), System.out, System.err));
+        Thread owner = Thread.currentThread();
+        Thread shutdown = Thread.ofPlatform().unstarted(() -> {
+            owner.interrupt();
+            try { owner.join(90_000); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        Runtime.getRuntime().addShutdownHook(shutdown);
+        int exit;
+        boolean shutdownInProgress = false;
+        try { exit = run(args, System.getenv(), System.out, System.err); }
+        finally {
+            try { Runtime.getRuntime().removeShutdownHook(shutdown); }
+            catch (IllegalStateException ignored) { shutdownInProgress = true; }
+        }
+        // Calling System.exit again during SIGTERM shutdown would block this thread while
+        // the shutdown hook waits for it. Return normally so the hook can complete.
+        if (!shutdownInProgress) System.exit(exit);
     }
 
     public static int run(String[] args, Map<String, String> environment, PrintStream out, PrintStream err) {
@@ -18,6 +34,9 @@ public final class WorkerMain {
             if (args.length == 0 || (args.length == 1 && (args[0].equals("help") || args[0].equals("--help")))) {
                 help(out);
                 return 0;
+            }
+            if (java.util.Set.of("recover", "outbox", "report", "ack").contains(args[0])) {
+                return stateCommand(args, environment, out);
             }
             boolean doctor = args.length == 1 && args[0].equals("doctor");
             boolean execute = args.length == 3 && args[0].equals("run") && args[1].equals("--source");
@@ -85,6 +104,38 @@ public final class WorkerMain {
         }
     }
 
+    private static int stateCommand(String[] args, Map<String, String> environment, PrintStream out)
+            throws IOException, InterruptedException {
+        boolean simple = args.length == 1 && (args[0].equals("recover") || args[0].equals("outbox"));
+        boolean report = args.length == 2 && args[0].equals("report");
+        boolean ack = args.length == 4 && args[0].equals("ack") && args[2].equals("--sha256");
+        if (!simple && !report && !ack) throw new IllegalArgumentException("Use recover, outbox, report UUID or ack UUID --sha256 DIGEST");
+        var config = WorkerConfig.load(environment, Path.of(System.getProperty("user.home")));
+        try (var state = WorkerState.open(config, true)) {
+            var store = new AttemptStore(state);
+            if (args[0].equals("recover")) {
+                int recovered = WorkerRecovery.recover(state, store, new DockerClient(config.dockerExecutable()));
+                out.println("Recovery: SUCCEEDED");
+                out.println("Recovered attempts: " + recovered);
+                out.println("Outbox remains local; no reports uploaded or source rerun.");
+            } else if (args[0].equals("outbox")) {
+                for (var journal : store.list()) {
+                    if (journal.delivery() == AttemptJournal.Delivery.PENDING) {
+                        store.verifiedResult(journal.attemptId());
+                        out.println(journal.attemptId() + " " + journal.resultSha256() + " " + store.resultPath(journal.attemptId()));
+                    }
+                }
+                out.println("Delivery: LOCAL_ONLY (middleware transport not implemented)");
+            } else if (report) {
+                section(out, "Durable report", new String(store.verifiedResult(java.util.UUID.fromString(args[1])), java.nio.charset.StandardCharsets.UTF_8));
+            } else {
+                store.acknowledge(java.util.UUID.fromString(args[1]), args[3]);
+                out.println("Local acknowledgement recorded; this command does not prove remote delivery.");
+            }
+        }
+        return 0;
+    }
+
     private static int doctor(WorkerConfig config, PrintStream out) throws IOException, InterruptedException {
         var docker = new DockerClient(config.dockerExecutable());
         var version = docker.command(Duration.ofSeconds(10), "version", "--format", "{{.Server.Version}}");
@@ -120,12 +171,17 @@ public final class WorkerMain {
                   java -jar worker/target/bfl-worker.jar run --source PATH/TO/Main.java
                   java -jar worker/target/bfl-worker.jar run-project --lab-root LAB_DIRECTORY --changes REPLACEMENT_DIRECTORY
                   java -jar worker/target/bfl-worker.jar lab-info --lab-root LAB_DIRECTORY
+                  java -jar worker/target/bfl-worker.jar recover
+                  java -jar worker/target/bfl-worker.jar outbox
+                  java -jar worker/target/bfl-worker.jar report ATTEMPT_UUID
+                  java -jar worker/target/bfl-worker.jar ack ATTEMPT_UUID --sha256 REPORT_DIGEST
 
                 Configuration: BFL_DOCKER_BIN, BFL_JAVA_IMAGE, BFL_PROJECT_IMAGE, BFL_STATE_ROOT.
                 run requires non-root Ubuntu/Linux and an approved cached Java image.
                 Only operator-controlled local source is supported in this increment.
                 run-project assembles a fixed Spring Boot base and approved replacement Java files.
-                Middleware polling and durable crash recovery are not implemented yet.
+                Runs reconcile unfinished local attempts before creating new resources.
+                Reports remain in a durable local outbox; middleware polling/delivery is not implemented.
                 """);
     }
 }

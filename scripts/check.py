@@ -52,7 +52,7 @@ def live_checks():
                               "run", "--source", str(source)], env=environment, timeout=90, expected=exit_code)
             if f"Outcome: {outcome}\n" not in output or "Cleanup: SUCCEEDED\n" not in output:
                 raise RuntimeError("Unexpected assessment or cleanup for " + name + "\n" + output[-4000:])
-            if list((base / "state").glob("attempt-*")):
+            if list((base / "state").glob("work-*")) or list((base / "state").glob("attempt-*")):
                 raise RuntimeError("Worker left a source workspace after " + name)
             checks.append({"fixture": name, "outcome": outcome, "cleanup": "SUCCEEDED"})
             print("PASS live:", name, outcome, flush=True)
@@ -66,13 +66,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true", help="Run real isolated Docker fixtures")
     parser.add_argument("--offline", action="store_true", help="Use cached Maven dependencies only")
+    parser.add_argument("--middleware-live", action="store_true", help="Run isolated PostgreSQL/HTTP admission checks without worker live fixtures")
     options = parser.parse_args()
     if not sys.platform.startswith("linux"):
         raise RuntimeError("Run the maintained gate inside Ubuntu/Linux")
     report_path = ROOT / "worker/target/check-report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     # Never leave an old success report looking like this run's result.
-    report = {"status": "RUNNING", "startedAtEpoch": time.time(), "liveRequested": options.live}
+    report = {"status": "RUNNING", "startedAtEpoch": time.time(), "liveRequested": options.live,
+              "middlewareLiveRequested": options.live or options.middleware_live}
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     try:
         arguments = ["mvn", "-B", "-ntp", "-f", "worker/pom.xml", "verify"]
@@ -93,6 +95,24 @@ def main():
         if totals["tests"] == 0 or any(totals[key] for key in ["failures", "errors", "skipped"]):
             raise RuntimeError("Unit tests incomplete: " + str(totals))
         report["unitTests"] = totals
+        middleware_args = ["mvn", "-B", "-ntp", "-f", "middleware/pom.xml", "clean", "verify"]
+        if options.offline:
+            middleware_args.insert(1, "-o")
+        print("RUN: middleware build and unit tests", flush=True)
+        print(command(middleware_args, timeout=600), end="", flush=True)
+        middleware_totals = {key: 0 for key in ["tests", "failures", "errors", "skipped"]}
+        middleware_suites = list((ROOT / "middleware/target/surefire-reports").glob("TEST-*.xml"))
+        if not middleware_suites:
+            raise RuntimeError("Missing middleware unit evidence")
+        for path in middleware_suites:
+            if path.stat().st_mtime < report["startedAtEpoch"] - 2:
+                raise RuntimeError("Stale middleware unit evidence")
+            suite = ET.parse(path).getroot()
+            for key in middleware_totals:
+                middleware_totals[key] += int(suite.get(key, "0"))
+        if middleware_totals["tests"] == 0 or any(middleware_totals[key] for key in ["failures", "errors", "skipped"]):
+            raise RuntimeError("Middleware unit tests incomplete: " + str(middleware_totals))
+        report["middlewareUnitTests"] = middleware_totals
         report["liveChecks"] = live_checks() if options.live else []
         if options.live:
             print("RUN: multi-file Spring Boot live verification", flush=True)
@@ -101,6 +121,22 @@ def main():
             if project_report.get("status") != "PASS" or project_report.get("startedAtEpoch", 0) < report["startedAtEpoch"]:
                 raise RuntimeError("Project live report is missing, stale or failed")
             report["projectLiveChecks"] = project_report["checks"]
+            print("RUN: crash recovery and durable outbox verification", flush=True)
+            print(command([sys.executable, str(ROOT / "scripts/verify-recovery.py")], timeout=1200), end="", flush=True)
+            recovery_report = json.loads((ROOT / "worker/target/recovery-live-report.json").read_text(encoding="utf-8"))
+            if recovery_report.get("status") != "PASS" or recovery_report.get("startedAtEpoch", 0) < report["startedAtEpoch"]:
+                raise RuntimeError("Recovery live report is missing, stale or failed")
+            report["recoveryLiveChecks"] = recovery_report["checks"]
+        if options.live or options.middleware_live:
+            print("RUN: PostgreSQL middleware admission verification", flush=True)
+            args = [sys.executable, str(ROOT / "scripts/verify-middleware.py")]
+            if options.offline:
+                args.append("--offline")
+            print(command(args, timeout=900), end="", flush=True)
+            middleware_report = json.loads((ROOT / "middleware/target/postgres-live-report.json").read_text(encoding="utf-8"))
+            if middleware_report.get("status") != "PASS" or middleware_report.get("startedAtEpoch", 0) < report["startedAtEpoch"]:
+                raise RuntimeError("Middleware live report is missing, stale or failed")
+            report["middlewarePostgresTests"] = middleware_report["integrationTests"]
         report["status"] = "PASS"
     except Exception as error:
         report["status"] = "FAIL"
@@ -108,7 +144,8 @@ def main():
         raise
     finally:
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print("PASS:", "build, tests and live execution" if options.live else "build and unit tests", flush=True)
+    summary = "build, tests and live execution" if options.live else "build, unit tests and PostgreSQL admission" if options.middleware_live else "build and unit tests"
+    print("PASS:", summary, flush=True)
     print("Report:", report_path)
 
 
